@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { User, MonthData, ExpensesData } = require('./models');
+const LeaveBalanceService = require('./services/leaveBalanceService');
 
 const defaultWorkdayHours = {
   0: 9, 1: 9, 2: 9, 3: 9, 4: 9
@@ -24,7 +25,13 @@ router.post('/api/auth/register', async (req, res) => {
       workStartDate: '',
       cibusCompanyShare: 66.67,
       cibusMonthlyBudget: 900,
-      defaultMealPrice: 45
+      defaultMealPrice: 45,
+      leaveSettings: {
+        annualVacationEntitlement: 15,
+        annualSickEntitlement: 12,
+        halfVacationDayDeduction: 0.5,
+        halfHolidayVacationDeduction: 0.5
+      }
     });
     await user.save();
     res.json({
@@ -37,7 +44,8 @@ router.post('/api/auth/register', async (req, res) => {
       workStartDate: user.workStartDate,
       cibusCompanyShare: user.cibusCompanyShare,
       cibusMonthlyBudget: user.cibusMonthlyBudget,
-      defaultMealPrice: user.defaultMealPrice
+      defaultMealPrice: user.defaultMealPrice,
+      leaveSettings: user.leaveSettings
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -61,8 +69,25 @@ router.post('/api/auth/login', async (req, res) => {
       workStartDate: user.workStartDate || '',
       cibusCompanyShare: user.cibusCompanyShare ?? 66.67,
       cibusMonthlyBudget: user.cibusMonthlyBudget ?? 900,
-      defaultMealPrice: user.defaultMealPrice ?? 45
+      defaultMealPrice: user.defaultMealPrice ?? 45,
+      leaveSettings: user.leaveSettings || {
+        annualVacationEntitlement: 15,
+        annualSickEntitlement: 12,
+        halfVacationDayDeduction: 0.5,
+        halfHolidayVacationDeduction: 0.5
+      }
     });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// Update Leave Settings
+router.post('/api/auth/leave-settings', async (req, res) => {
+  try {
+    const { username, leaveSettings } = req.body;
+    await User.findOneAndUpdate({ username }, { $set: { leaveSettings } });
+    res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -146,6 +171,30 @@ router.post('/api/auth/cibus-settings', async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// --- Leave Balance Endpoints ---
+router.get('/api/leave/balance', async (req, res) => {
+  try {
+    // Read excludeDay from query params
+    const { username, date, excludeDay } = req.query;
+    if (!username || !date) return res.status(400).json({ error: "Missing required query params" });
+
+    const balanceData = await LeaveBalanceService.getLeaveBalance(username, date, excludeDay);
+    res.json(balanceData);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/api/leave/balance/preview', async (req, res) => {
+  try {
+    const { username, date, dayType, duration, existingDayId } = req.body;
+    const previewData = await LeaveBalanceService.previewLeaveChange(username, date, dayType, duration, existingDayId);
+    res.json(previewData);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 

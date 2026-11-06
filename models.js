@@ -19,7 +19,13 @@ const UserSchema = new mongoose.Schema({
   workStartDate: { type: String, default: '' },
   cibusCompanyShare: { type: Number, default: 66.67 },
   cibusMonthlyBudget: { type: Number, default: 900 },
-  defaultMealPrice: { type: Number, default: 45 }
+  defaultMealPrice: { type: Number, default: 45 },
+  leaveSettings: {
+    annualVacationEntitlement: { type: Number, default: 15 },
+    annualSickEntitlement: { type: Number, default: 12 },
+    halfVacationDayDeduction: { type: Number, default: 0.5 },
+    halfHolidayVacationDeduction: { type: Number, default: 0.5 }
+  }
 });
 
 const MonthDataSchema = new mongoose.Schema({
