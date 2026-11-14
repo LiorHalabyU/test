@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { User, MonthData, ExpensesData } = require('./models');
+const { User, MonthData, ExpensesData, SavedExpense } = require('./models');
 const LeaveBalanceService = require('./services/leaveBalanceService');
 
 const defaultWorkdayHours = {
@@ -177,7 +177,6 @@ router.post('/api/auth/cibus-settings', async (req, res) => {
 // --- Leave Balance Endpoints ---
 router.get('/api/leave/balance', async (req, res) => {
   try {
-    // Read excludeDay from query params
     const { username, date, excludeDay } = req.query;
     if (!username || !date) return res.status(400).json({ error: "Missing required query params" });
 
@@ -198,7 +197,7 @@ router.post('/api/leave/balance/preview', async (req, res) => {
   }
 });
 
-// Get Month Data
+// --- Work Data Endpoints ---
 router.get('/api/workdata/:username/:month', async (req, res) => {
   try {
     const doc = await MonthData.findOne({ username: req.params.username, month: req.params.month });
@@ -208,7 +207,6 @@ router.get('/api/workdata/:username/:month', async (req, res) => {
   }
 });
 
-// Update Day Data
 router.post('/api/workdata/:username/:month', async (req, res) => {
   try {
     const { username, month } = req.params;
@@ -230,7 +228,7 @@ router.post('/api/workdata/:username/:month', async (req, res) => {
   }
 });
 
-// Get Expenses Data
+// --- Expenses Endpoints ---
 router.get('/api/expenses/:username/:month', async (req, res) => {
   try {
     const doc = await ExpensesData.findOne({ username: req.params.username, month: req.params.month });
@@ -240,7 +238,6 @@ router.get('/api/expenses/:username/:month', async (req, res) => {
   }
 });
 
-// Update Expenses Data
 router.post('/api/expenses/:username/:month', async (req, res) => {
   try {
     const { username, month } = req.params;
@@ -254,7 +251,53 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
 
     res.json({ success: true });
   } catch (err) {
-    console.error("Save Expenses Error:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Saved Expenses (Templates) Endpoints ---
+router.get('/api/saved-expenses/:username', async (req, res) => {
+  try {
+    const templates = await SavedExpense.find({ username: req.params.username }).sort({ createdAt: -1 });
+    res.json(templates);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.post('/api/saved-expenses/:username', async (req, res) => {
+  try {
+    const template = new SavedExpense({
+      ...req.body,
+      username: req.params.username
+    });
+    await template.save();
+    res.json(template);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/api/saved-expenses/:username/:id', async (req, res) => {
+  try {
+    const template = await SavedExpense.findOneAndUpdate(
+        { _id: req.params.id, username: req.params.username },
+        req.body,
+        { new: true }
+    );
+    if (!template) return res.status(404).json({ error: 'Template not found' });
+    res.json(template);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.delete('/api/saved-expenses/:username/:id', async (req, res) => {
+  try {
+    const result = await SavedExpense.findOneAndDelete({ _id: req.params.id, username: req.params.username });
+    if (!result) return res.status(404).json({ error: 'Template not found' });
+    res.json({ success: true });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });

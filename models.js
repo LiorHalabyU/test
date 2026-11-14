@@ -44,11 +44,25 @@ const ExpensesDataSchema = new mongoose.Schema({
   }
 }, { minimize: false });
 
+const SavedExpenseSchema = new mongoose.Schema({
+  username: { type: String, required: true },
+  category: { type: String, required: true, enum: ['food', 'fuel', 'other'] },
+  templateName: { type: String, required: true },
+  amount: { type: Number, required: true },
+  // Category specific fields
+  description: { type: String }, // food, other
+  isCibus: { type: Boolean },    // food
+  station: { type: String },     // fuel
+  pricePerLiter: { type: Number } // fuel
+}, { timestamps: true });
+
 MonthDataSchema.index({ username: 1, month: 1 }, { unique: true });
 ExpensesDataSchema.index({ username: 1, month: 1 }, { unique: true });
+SavedExpenseSchema.index({ username: 1, category: 1 });
 
 module.exports = {
   User: mongoose.model('User', UserSchema),
   MonthData: mongoose.model('MonthData', MonthDataSchema),
-  ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema)
+  ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
+  SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema)
 };
