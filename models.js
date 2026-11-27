@@ -20,6 +20,7 @@ const UserSchema = new mongoose.Schema({
   cibusCompanyShare: { type: Number, default: 66.67 },
   cibusMonthlyBudget: { type: Number, default: 900 },
   defaultMealPrice: { type: Number, default: 45 },
+  buyMeEnabled: { type: Boolean, default: false },
   leaveSettings: {
     annualVacationEntitlement: { type: Number, default: 15 },
     annualSickEntitlement: { type: Number, default: 12 },
@@ -56,13 +57,31 @@ const SavedExpenseSchema = new mongoose.Schema({
   pricePerLiter: { type: Number } // fuel
 }, { timestamps: true });
 
+const BuyMeTransactionSchema = new mongoose.Schema({
+  username: { type: String, required: true },
+  type: { type: String, required: true, enum: ['deposit', 'withdrawal', 'adjustment'] },
+  amount: { type: Number, required: true }, // Positive for deposit/withdrawal; signed (+/-) for adjustment
+  date: { type: String, required: true },   // YYYY-MM-DD
+  cibusMonth: { type: String, default: null }, // YYYY-MM (populated for Cibus-funded deposits)
+  linkedCibusTransactionId: { type: String, default: null },
+  personalCost: { type: Number, default: 0 },
+  cibusContribution: { type: Number, default: 0 },
+  cibusCompanyShareAtTime: { type: Number, default: null },
+  description: { type: String, default: '' },
+  idempotencyKey: { type: String, default: undefined }
+}, { timestamps: true });
+
 MonthDataSchema.index({ username: 1, month: 1 }, { unique: true });
 ExpensesDataSchema.index({ username: 1, month: 1 }, { unique: true });
 SavedExpenseSchema.index({ username: 1, category: 1 });
+BuyMeTransactionSchema.index({ username: 1, date: -1, createdAt: -1 });
+BuyMeTransactionSchema.index({ username: 1, linkedCibusTransactionId: 1 });
+BuyMeTransactionSchema.index({ username: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
 
 module.exports = {
   User: mongoose.model('User', UserSchema),
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
-  SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema)
+  SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema),
+  BuyMeTransaction: mongoose.model('BuyMeTransaction', BuyMeTransactionSchema)
 };
