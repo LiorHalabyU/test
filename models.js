@@ -76,12 +76,33 @@ ExpensesDataSchema.index({ username: 1, month: 1 }, { unique: true });
 SavedExpenseSchema.index({ username: 1, category: 1 });
 BuyMeTransactionSchema.index({ username: 1, date: -1, createdAt: -1 });
 BuyMeTransactionSchema.index({ username: 1, linkedCibusTransactionId: 1 });
-BuyMeTransactionSchema.index({ username: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+BuyMeTransactionSchema.index(
+    { username: 1, idempotencyKey: 1 },
+    {
+      unique: true,
+      partialFilterExpression: { idempotencyKey: { $type: 'string' } }
+    }
+);
+
+const BuyMeTransaction = mongoose.model('BuyMeTransaction', BuyMeTransactionSchema);
+
+// Automatically drops the old sparse index and builds the partial unique index on startup
+const syncBuyMeIndexes = () => {
+  BuyMeTransaction.syncIndexes().catch((err) => {
+    console.error('Failed to sync BuyMeTransaction indexes:', err.message);
+  });
+};
+
+if (mongoose.connection.readyState === 1) {
+  syncBuyMeIndexes();
+} else {
+  mongoose.connection.once('open', syncBuyMeIndexes);
+}
 
 module.exports = {
   User: mongoose.model('User', UserSchema),
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
   SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema),
-  BuyMeTransaction: mongoose.model('BuyMeTransaction', BuyMeTransactionSchema)
+  BuyMeTransaction
 };
