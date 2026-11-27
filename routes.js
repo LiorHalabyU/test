@@ -2,7 +2,15 @@ const express = require('express');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
 const router = express.Router();
-const { User, MonthData, ExpensesData, SavedExpense, BuyMeTransaction } = require('./models');
+const {
+  User,
+  MonthData,
+  ExpensesData,
+  SavedExpense,
+  BuyMeTransaction,
+  BuyMeCard,
+  BuyMeCardTransaction
+} = require('./models');
 const LeaveBalanceService = require('./services/leaveBalanceService');
 
 const defaultWorkdayHours = {
@@ -30,10 +38,22 @@ const withUserLock = async (username, fn) => {
   }
 };
 
-// --- Helper Utilities for BuyMe & Cibus ---
+// --- Helper Utilities ---
 const roundMoney = (val) => Math.round((Number(val) + Number.EPSILON) * 100) / 100;
 
 const generateTxId = () => `bm_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+const getTodayDateStr = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+const isValidDateStr = (str) => typeof str === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(str);
+
+const isCardExpired = (expirationDate, todayStr = getTodayDateStr()) => {
+  if (!expirationDate || !isValidDateStr(expirationDate)) return false;
+  return expirationDate < todayStr;
+};
 
 const isDateAfterWorkStart = (dateStr, workStartDate) => {
   if (!workStartDate) return true;
@@ -65,58 +85,6 @@ const getCibusMonthSummary = async (user, month, session = null) => {
   return { data, cibusSpent, budget, availableCibus };
 };
 
-const computeBuyMeSummary = (transactions, targetMonth = null) => {
-  let currentBalance = 0;
-  let totalAllocated = 0;
-  let totalSpent = 0;
-  let totalAdjustments = 0;
-  let totalPersonalCost = 0;
-  let totalCibusContribution = 0;
-
-  let monthlyAllocated = 0;
-  let monthlyPersonalCost = 0;
-  let monthlyCibusContribution = 0;
-
-  for (const tx of transactions) {
-    const amt = Number(tx.amount || 0);
-    if (tx.type === 'deposit') {
-      currentBalance += amt;
-      totalAllocated += amt;
-      totalPersonalCost += Number(tx.personalCost || 0);
-      totalCibusContribution += Number(tx.cibusContribution || 0);
-
-      if (targetMonth && tx.cibusMonth === targetMonth) {
-        monthlyAllocated += amt;
-        monthlyPersonalCost += Number(tx.personalCost || 0);
-        monthlyCibusContribution += Number(tx.cibusContribution || 0);
-      }
-    } else if (tx.type === 'withdrawal') {
-      currentBalance -= amt;
-      totalSpent += amt;
-    } else if (tx.type === 'adjustment') {
-      currentBalance += amt;
-      totalAdjustments += amt;
-    }
-  }
-
-  return {
-    summary: {
-      currentBalance: roundMoney(currentBalance),
-      totalAllocated: roundMoney(totalAllocated),
-      totalSpent: roundMoney(totalSpent),
-      totalAdjustments: roundMoney(totalAdjustments),
-      totalPersonalCost: roundMoney(totalPersonalCost),
-      totalCibusContribution: roundMoney(totalCibusContribution)
-    },
-    monthly: {
-      month: targetMonth,
-      allocated: roundMoney(monthlyAllocated),
-      personalCost: roundMoney(monthlyPersonalCost),
-      cibusContribution: roundMoney(monthlyCibusContribution)
-    }
-  };
-};
-
 // Runs fn(session) inside a MongoDB transaction if supported (replica set),
 // otherwise runs fn(null) with application-level rollback support.
 const runWithOptionalTransaction = async (fn) => {
@@ -144,9 +112,296 @@ const runWithOptionalTransaction = async (fn) => {
   }
 };
 
+// --- Safe, Idempotent Migration from Legacy Single-Balance BuyMeTransaction ---
+const migrateLegacyBuyMeData = async (username) => {
+  const legacyTxs = await BuyMeTransaction.find({
+    username,
+    migrated: { $ne: true }
+  }).sort({ date: 1, createdAt: 1 }).lean();
+
+  if (!legacyTxs.length) return;
+
+  const migratedCardByLegacyId = new Map();
+  const createdCards = [];
+
+  // 1. Convert every historical deposit and positive adjustment into an individual BuyMeCard
+  for (const tx of legacyTxs) {
+    if (tx.type === 'deposit' || (tx.type === 'adjustment' && Number(tx.amount) > 0)) {
+      const legacyId = tx._id.toString();
+      let card = await BuyMeCard.findOne({ username, migratedFromTxId: legacyId });
+      if (!card) {
+        const isDeposit = tx.type === 'deposit';
+        const defaultName =
+            !tx.description || tx.description === 'BuyMe Top-up' || tx.description === 'Added to BuyMe'
+                ? 'BuyMe Card'
+                : tx.description;
+
+        card = await BuyMeCard.create({
+          username,
+          name: isDeposit ? defaultName : (tx.description || 'Starting Balance Card'),
+          initialAmount: roundMoney(tx.amount),
+          date: tx.date,
+          expirationDate: null,
+          source: isDeposit ? 'cibus' : 'manual',
+          cibusMonth: isDeposit ? tx.cibusMonth : null,
+          linkedCibusTransactionId: isDeposit ? tx.linkedCibusTransactionId : null,
+          personalCost: isDeposit ? roundMoney(tx.personalCost || 0) : 0,
+          cibusContribution: isDeposit ? roundMoney(tx.cibusContribution || 0) : 0,
+          cibusCompanyShareAtTime: isDeposit ? tx.cibusCompanyShareAtTime : null,
+          migratedFromTxId: legacyId
+        });
+      }
+      migratedCardByLegacyId.set(legacyId, card);
+      createdCards.push({
+        card,
+        remaining: roundMoney(card.initialAmount)
+      });
+    }
+  }
+
+  // 2. Migrate historical withdrawals & negative adjustments safely:
+  //    - If exactly ONE migrated card existed on or before tx.date with sufficient balance, link it reliably.
+  //    - Otherwise, do NOT assign arbitrarily; preserve as an unassigned legacy transaction so totals stay exact.
+  for (const tx of legacyTxs) {
+    if (tx.type === 'withdrawal' || (tx.type === 'adjustment' && Number(tx.amount) < 0)) {
+      const legacyId = tx._id.toString();
+      const existing = await BuyMeCardTransaction.findOne({ username, migratedFromTxId: legacyId });
+      if (!existing) {
+        const absAmt = roundMoney(Math.abs(tx.amount));
+        const eligible = createdCards.filter(
+            (entry) => entry.card.date <= tx.date && entry.remaining + 0.001 >= absAmt
+        );
+
+        let assignedCardId = null;
+        let isLegacyUnassigned = true;
+
+        if (eligible.length === 1) {
+          assignedCardId = eligible[0].card._id;
+          eligible[0].remaining = roundMoney(eligible[0].remaining - absAmt);
+          isLegacyUnassigned = false;
+        }
+
+        await BuyMeCardTransaction.create({
+          username,
+          cardId: assignedCardId,
+          type: tx.type,
+          amount: roundMoney(tx.amount),
+          date: tx.date,
+          description: tx.description || (tx.type === 'withdrawal' ? 'BuyMe Spending' : 'Balance Correction'),
+          isLegacyUnassigned,
+          migratedFromTxId: legacyId
+        });
+      }
+    }
+  }
+
+  // 3. Mark legacy records as migrated (never deleting historical records)
+  await BuyMeTransaction.updateMany(
+      { _id: { $in: legacyTxs.map((t) => t._id) } },
+      { $set: { migrated: true } }
+  );
+};
+
+// --- Core Aggregation: Derive All Card Balances & Global Dashboard Summary ---
+const buildBuyMeDashboardPayload = async (user, targetMonth) => {
+  const username = user.username;
+  const todayStr = getTodayDateStr();
+
+  const [rawCards, rawTransactions] = await Promise.all([
+    BuyMeCard.find({ username }).sort({ date: -1, createdAt: -1 }).lean(),
+    BuyMeCardTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean()
+  ]);
+
+  const txByCardId = new Map();
+  const unassignedTransactions = [];
+
+  for (const tx of rawTransactions) {
+    if (tx.cardId) {
+      const key = tx.cardId.toString();
+      if (!txByCardId.has(key)) txByCardId.set(key, []);
+      txByCardId.get(key).push(tx);
+    } else {
+      unassignedTransactions.push(tx);
+    }
+  }
+
+  let activeCardsBalance = 0;
+  let totalAllocated = 0;
+  let totalSpent = 0;
+  let totalAdjustments = 0;
+  let totalPersonalCost = 0;
+  let totalCibusContribution = 0;
+  let expiredUnusedBalance = 0;
+
+  let monthlyAllocated = 0;
+  let monthlyPersonalCost = 0;
+  let monthlyCibusContribution = 0;
+
+  const cardLookup = new Map();
+
+  const cards = rawCards.map((card) => {
+    const idStr = card._id.toString();
+    const cardTxs = txByCardId.get(idStr) || [];
+
+    let cardSpent = 0;
+    let cardAdjustments = 0;
+
+    for (const tx of cardTxs) {
+      const amt = Number(tx.amount || 0);
+      if (tx.type === 'withdrawal') {
+        cardSpent += amt;
+      } else if (tx.type === 'adjustment') {
+        cardAdjustments += amt;
+      }
+    }
+
+    const initialAmount = roundMoney(card.initialAmount);
+    const spentAmount = roundMoney(cardSpent);
+    const adjustmentAmount = roundMoney(cardAdjustments);
+    const remainingBalance = roundMoney(Math.max(0, initialAmount - spentAmount + adjustmentAmount));
+
+    const expired = isCardExpired(card.expirationDate, todayStr);
+    const fullyUsed = remainingBalance <= 0;
+    const status = expired ? 'expired' : (fullyUsed ? 'used' : 'active');
+    const inactiveReason = expired ? 'expired' : (fullyUsed ? 'fully_used' : null);
+
+    const personalCost = roundMoney(card.personalCost || 0);
+    const cibusContribution = roundMoney(card.cibusContribution || 0);
+    const personalCostRatio = initialAmount > 0 ? personalCost / initialAmount : 0;
+
+    totalAllocated += initialAmount;
+    totalSpent += spentAmount;
+    totalAdjustments += adjustmentAmount;
+    totalPersonalCost += personalCost;
+    totalCibusContribution += cibusContribution;
+
+    if (status === 'active') {
+      activeCardsBalance += remainingBalance;
+    } else if (status === 'expired' && remainingBalance > 0) {
+      expiredUnusedBalance += remainingBalance;
+    }
+
+    if (targetMonth && card.cibusMonth === targetMonth) {
+      monthlyAllocated += initialAmount;
+      monthlyPersonalCost += personalCost;
+      monthlyCibusContribution += cibusContribution;
+    }
+
+    const enriched = {
+      ...card,
+      _id: idStr,
+      initialAmount,
+      spentAmount,
+      adjustmentAmount,
+      remainingBalance,
+      personalCost,
+      cibusContribution,
+      personalCostRatio,
+      status,
+      isActive: status === 'active',
+      isExpired: expired,
+      inactiveReason,
+      transactions: cardTxs.map((t) => ({
+        ...t,
+        _id: t._id.toString(),
+        cardId: idStr,
+        cardName: card.name || 'BuyMe Card',
+        personalCostRatio
+      }))
+    };
+
+    cardLookup.set(idStr, enriched);
+    return enriched;
+  });
+
+  // Include any legacy unassigned withdrawals/adjustments so totals match prior history
+  let unassignedSpent = 0;
+  let unassignedAdj = 0;
+  for (const tx of unassignedTransactions) {
+    if (tx.type === 'withdrawal') unassignedSpent += Number(tx.amount || 0);
+    if (tx.type === 'adjustment') unassignedAdj += Number(tx.amount || 0);
+  }
+  totalSpent += unassignedSpent;
+  totalAdjustments += unassignedAdj;
+
+  const currentBalance = roundMoney(Math.max(0, activeCardsBalance - unassignedSpent + unassignedAdj));
+
+  const activeCards = cards.filter((c) => c.isActive);
+  const inactiveCards = cards.filter((c) => !c.isActive);
+
+  // Unified chronological history (card creations + card spending + adjustments)
+  const unifiedHistory = [
+    ...cards.map((c) => ({
+      _id: `card_${c._id}`,
+      entityId: c._id,
+      cardId: c._id,
+      cardName: c.name || 'BuyMe Card',
+      type: 'card_created',
+      source: c.source,
+      amount: c.initialAmount,
+      date: c.date,
+      expirationDate: c.expirationDate,
+      cibusMonth: c.cibusMonth,
+      personalCost: c.personalCost,
+      cibusContribution: c.cibusContribution,
+      description: c.name || 'BuyMe Card',
+      createdAt: c.createdAt
+    })),
+    ...rawTransactions.map((tx) => {
+      const linkedCard = tx.cardId ? cardLookup.get(tx.cardId.toString()) : null;
+      return {
+        ...tx,
+        _id: tx._id.toString(),
+        entityId: tx._id.toString(),
+        cardId: tx.cardId ? tx.cardId.toString() : null,
+        cardName: linkedCard ? (linkedCard.name || 'BuyMe Card') : 'Legacy Balance',
+        personalCostRatio: linkedCard ? linkedCard.personalCostRatio : (totalAllocated > 0 ? totalPersonalCost / totalAllocated : 0)
+      };
+    })
+  ].sort((a, b) => {
+    if (b.date !== a.date) return b.date.localeCompare(a.date);
+    return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
+  });
+
+  const { availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, targetMonth);
+
+  return {
+    success: true,
+    enabled: true,
+    summary: {
+      currentBalance,
+      totalAllocated: roundMoney(totalAllocated),
+      totalSpent: roundMoney(totalSpent),
+      totalAdjustments: roundMoney(totalAdjustments),
+      totalPersonalCost: roundMoney(totalPersonalCost),
+      totalCibusContribution: roundMoney(totalCibusContribution),
+      expiredUnusedBalance: roundMoney(expiredUnusedBalance),
+      unassignedLegacySpent: roundMoney(unassignedSpent),
+      activeCardCount: activeCards.length,
+      inactiveCardCount: inactiveCards.length
+    },
+    monthly: {
+      month: targetMonth,
+      allocated: roundMoney(monthlyAllocated),
+      personalCost: roundMoney(monthlyPersonalCost),
+      cibusContribution: roundMoney(monthlyCibusContribution)
+    },
+    cibus: {
+      month: targetMonth,
+      budget,
+      spent: cibusSpent,
+      available: availableCibus,
+      companyShare: Number(user.cibusCompanyShare ?? 66.67)
+    },
+    cards,
+    activeCards,
+    inactiveCards,
+    transactions: unifiedHistory
+  };
+};
+
 // --- Auth & User Settings Endpoints ---
 
-// Register
 router.post('/api/auth/register', async (req, res) => {
   try {
     const { username, password } = req.body;
@@ -193,7 +448,6 @@ router.post('/api/auth/register', async (req, res) => {
   }
 });
 
-// Login
 router.post('/api/auth/login', async (req, res) => {
   try {
     const { username, password } = req.body;
@@ -224,7 +478,6 @@ router.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Update Leave Settings
 router.post('/api/auth/leave-settings', async (req, res) => {
   try {
     const { username, leaveSettings } = req.body;
@@ -235,7 +488,6 @@ router.post('/api/auth/leave-settings', async (req, res) => {
   }
 });
 
-// Change Password
 router.post('/api/auth/change-password', async (req, res) => {
   try {
     const { username, oldPassword, newPassword } = req.body;
@@ -250,7 +502,6 @@ router.post('/api/auth/change-password', async (req, res) => {
   }
 });
 
-// Update Theme
 router.post('/api/auth/theme', async (req, res) => {
   try {
     const { username, theme } = req.body;
@@ -261,7 +512,6 @@ router.post('/api/auth/theme', async (req, res) => {
   }
 });
 
-// Update View Mode
 router.post('/api/auth/viewmode', async (req, res) => {
   try {
     const { username, viewMode } = req.body;
@@ -272,7 +522,6 @@ router.post('/api/auth/viewmode', async (req, res) => {
   }
 });
 
-// Update Default Hours (Global fallback)
 router.post('/api/auth/default-hours', async (req, res) => {
   try {
     const { username, defaultStartTime, defaultEndTime } = req.body;
@@ -283,7 +532,6 @@ router.post('/api/auth/default-hours', async (req, res) => {
   }
 });
 
-// Update Specific Workday Target Hours
 router.post('/api/auth/workday-hours', async (req, res) => {
   try {
     const { username, workdayHours } = req.body;
@@ -294,7 +542,6 @@ router.post('/api/auth/workday-hours', async (req, res) => {
   }
 });
 
-// Update Work Start Date
 router.post('/api/auth/work-start-date', async (req, res) => {
   try {
     const { username, workStartDate } = req.body;
@@ -305,7 +552,6 @@ router.post('/api/auth/work-start-date', async (req, res) => {
   }
 });
 
-// Update Cibus Settings
 router.post('/api/auth/cibus-settings', async (req, res) => {
   try {
     const { username, cibusCompanyShare, cibusMonthlyBudget, defaultMealPrice } = req.body;
@@ -316,7 +562,6 @@ router.post('/api/auth/cibus-settings', async (req, res) => {
   }
 });
 
-// Update BuyMe Feature Toggle (Never deletes historical data)
 router.post('/api/auth/buyme-settings', async (req, res) => {
   try {
     const { username, buyMeEnabled } = req.body;
@@ -334,7 +579,7 @@ router.post('/api/auth/buyme-settings', async (req, res) => {
 router.get('/api/leave/balance', async (req, res) => {
   try {
     const { username, date, excludeDay } = req.query;
-    if (!username || !date) return res.status(400).json({ error: "Missing required query params" });
+    if (!username || !date) return res.status(400).json({ error: 'Missing required query params' });
 
     const balanceData = await LeaveBalanceService.getLeaveBalance(username, date, excludeDay);
     res.json(balanceData);
@@ -406,7 +651,7 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
 
       const nextIds = new Set(nextFood.map((item) => item.id));
       const removedBuyMeLinked = prevFood.filter(
-          (item) => item.isBuyMeTopUp && item.linkedBuyMeTxId && !nextIds.has(item.id)
+          (item) => item.isBuyMeTopUp && !nextIds.has(item.id)
       );
 
       await runWithOptionalTransaction(async (session) => {
@@ -419,15 +664,34 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
             updateOpts
         );
 
-        // Keep BuyMe history in sync if a BuyMe Top-up Cibus purchase was deleted from the Cibus view
+        // If a BuyMe Card Cibus purchase was deleted from Monthly Expenses, remove its linked BuyMeCard & card transactions
         if (removedBuyMeLinked.length > 0) {
-          const buyMeIds = removedBuyMeLinked.map((item) => item.linkedBuyMeTxId);
-          const deleteQuery = BuyMeTransaction.deleteMany({
+          const cibusTxIds = removedBuyMeLinked.map((item) => item.id).filter(Boolean);
+          const cardIdsFromFood = removedBuyMeLinked
+              .map((item) => item.linkedBuyMeCardId || item.linkedBuyMeTxId)
+              .filter((id) => id && mongoose.Types.ObjectId.isValid(id));
+
+          const findQuery = BuyMeCard.find({
             username,
-            _id: { $in: buyMeIds }
+            $or: [
+              ...(cibusTxIds.length ? [{ linkedCibusTransactionId: { $in: cibusTxIds } }] : []),
+              ...(cardIdsFromFood.length ? [{ _id: { $in: cardIdsFromFood } }] : [])
+            ]
           });
-          if (session) deleteQuery.session(session);
-          await deleteQuery;
+          if (session) findQuery.session(session);
+          const cardsToRemove = await findQuery;
+          const cardObjectIds = cardsToRemove.map((c) => c._id);
+
+          if (cardObjectIds.length > 0) {
+            const delTxQuery = BuyMeCardTransaction.deleteMany({ username, cardId: { $in: cardObjectIds } });
+            const delCardQuery = BuyMeCard.deleteMany({ username, _id: { $in: cardObjectIds } });
+            if (session) {
+              delTxQuery.session(session);
+              delCardQuery.session(session);
+            }
+            await delTxQuery;
+            await delCardQuery;
+          }
         }
       });
     });
@@ -438,50 +702,14 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
   }
 });
 
-// --- BuyMe Balance Endpoints ---
+// --- BuyMe Individual Gift Cards Endpoints ---
 
-// Get BuyMe Dashboard Data (persistent balance, monthly summary, available Cibus, full history)
+// GET Dashboard Data (triggers safe automatic migration once if legacy records exist)
 router.get('/api/buyme/:username', async (req, res) => {
-  try {
-    const { username } = req.params;
-    const now = new Date();
-    const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    const month = req.query.month || defaultMonth;
-
-    const user = await User.findOne({ username });
-    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
-
-    if (!user.buyMeEnabled) {
-      return res.status(403).json({ success: false, message: 'BuyMe feature is disabled.' });
-    }
-
-    const transactions = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-    const { summary, monthly } = computeBuyMeSummary(transactions, month);
-    const { availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, month);
-
-    res.json({
-      success: true,
-      enabled: true,
-      summary,
-      monthly,
-      cibus: {
-        month,
-        budget,
-        spent: cibusSpent,
-        available: availableCibus,
-        companyShare: Number(user.cibusCompanyShare ?? 66.67)
-      },
-      transactions
-    });
-  } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
-  }
-});
-
-// Atomic BuyMe Top-Up (Creates real Cibus purchase + linked BuyMe deposit)
-router.post('/api/buyme/:username/topup', async (req, res) => {
   const { username } = req.params;
-  const { amount, date, description, idempotencyKey } = req.body;
+  const now = new Date();
+  const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const month = req.query.month || defaultMonth;
 
   try {
     const result = await withUserLock(username, async () => {
@@ -491,132 +719,155 @@ router.post('/api/buyme/:username/topup', async (req, res) => {
         return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
       }
 
-      const parsedAmount = roundMoney(amount);
-      if (!parsedAmount || parsedAmount <= 0 || isNaN(parsedAmount)) {
-        return { status: 400, body: { success: false, message: 'Top-up amount must be greater than 0.' } };
-      }
-      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-        return { status: 400, body: { success: false, message: 'A valid date (YYYY-MM-DD) is required.' } };
+      await migrateLegacyBuyMeData(username);
+      const payload = await buildBuyMeDashboardPayload(user, month);
+      return { status: 200, body: payload };
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST Create a New Individual BuyMe Card (Atomically creates Cibus purchase when source === 'cibus')
+router.post('/api/buyme/:username/cards', async (req, res) => {
+  const { username } = req.params;
+  const { amount, date, expirationDate, name, source = 'cibus', idempotencyKey, month } = req.body;
+
+  try {
+    const result = await withUserLock(username, async () => {
+      const user = await User.findOne({ username });
+      if (!user) return { status: 404, body: { success: false, message: 'User not found.' } };
+      if (!user.buyMeEnabled) {
+        return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
       }
 
-      // Idempotency check to prevent duplicate allocations
+      await migrateLegacyBuyMeData(username);
+
+      const parsedAmount = roundMoney(amount);
+      if (!parsedAmount || parsedAmount <= 0 || isNaN(parsedAmount)) {
+        return { status: 400, body: { success: false, message: 'Card amount must be greater than 0.' } };
+      }
+      if (!isValidDateStr(date)) {
+        return { status: 400, body: { success: false, message: 'A valid creation date (YYYY-MM-DD) is required.' } };
+      }
+      const cleanExpDate = expirationDate && String(expirationDate).trim() ? String(expirationDate).trim() : null;
+      if (cleanExpDate && !isValidDateStr(cleanExpDate)) {
+        return { status: 400, body: { success: false, message: 'Expiration date must be in YYYY-MM-DD format.' } };
+      }
+
+      const cardSource = source === 'manual' ? 'manual' : 'cibus';
+      const cardName = (name && String(name).trim()) ? String(name).trim() : 'BuyMe Card';
+      const targetMonth = month || date.slice(0, 7);
+
+      // Idempotency check to prevent duplicate card creation
       if (idempotencyKey) {
-        const existing = await BuyMeTransaction.findOne({ username, idempotencyKey }).lean();
-        if (existing) {
-          const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-          const cibusMonth = existing.cibusMonth || date.slice(0, 7);
-          const { summary, monthly } = computeBuyMeSummary(allTxs, cibusMonth);
-          const { data: expensesData, availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, cibusMonth);
-          return {
-            status: 200,
-            body: {
-              success: true,
-              duplicate: true,
-              transaction: existing,
-              expensesData,
-              summary,
-              monthly,
-              cibus: { month: cibusMonth, budget, spent: cibusSpent, available: availableCibus, companyShare: Number(user.cibusCompanyShare ?? 66.67) },
-              transactions: allTxs
-            }
-          };
+        const existingCard = await BuyMeCard.findOne({ username, idempotencyKey }).lean();
+        if (existingCard) {
+          const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+          return { status: 200, body: { ...payload, duplicate: true, card: existingCard } };
         }
       }
 
-      const cibusMonth = date.slice(0, 7);
+      const cibusMonth = cardSource === 'cibus' ? date.slice(0, 7) : null;
       const companyShare = Number(user.cibusCompanyShare ?? 66.67);
-      const personalParticipation = (100 - companyShare) / 100;
-      const personalCost = roundMoney(parsedAmount * personalParticipation);
-      const cibusContribution = roundMoney(parsedAmount - personalCost);
-      const cibusTxId = generateTxId();
-      const txDescription = (description && description.trim()) ? description.trim() : 'BuyMe Top-up';
+      const personalCost = cardSource === 'cibus'
+          ? roundMoney(parsedAmount * ((100 - companyShare) / 100))
+          : 0;
+      const cibusContribution = cardSource === 'cibus'
+          ? roundMoney(parsedAmount - personalCost)
+          : 0;
+      const cibusTxId = cardSource === 'cibus' ? generateTxId() : null;
 
-      let createdBuyMeTx = null;
+      let createdCard = null;
       let updatedExpensesData = null;
 
       await runWithOptionalTransaction(async (session) => {
-        const { data: currentExpenses, availableCibus } = await getCibusMonthSummary(user, cibusMonth, session);
-
-        if (parsedAmount > availableCibus + 0.001) {
-          const err = new Error(`Insufficient Cibus balance for ${cibusMonth}. Available: ₪${availableCibus.toFixed(2)}`);
-          err.statusCode = 400;
-          throw err;
-        }
-
-        // Operation B (prepare persistent BuyMe deposit)
-        const buyMeDoc = new BuyMeTransaction({
-          username,
-          type: 'deposit',
-          amount: parsedAmount,
-          date,
-          cibusMonth,
-          linkedCibusTransactionId: cibusTxId,
-          personalCost,
-          cibusContribution,
-          cibusCompanyShareAtTime: companyShare,
-          description: txDescription,
-          ...(idempotencyKey ? { idempotencyKey } : {})
-        });
-
-        await buyMeDoc.save(session ? { session } : {});
-        createdBuyMeTx = buyMeDoc.toObject();
-
-        // Operation A (create actual Cibus purchase inside ExpensesData.data.food)
-        const cibusPurchase = {
-          id: cibusTxId,
-          date,
-          description: txDescription,
-          isCibus: true,
-          isBuyMeTopUp: true,
-          transactionType: 'buyme_topup',
-          linkedBuyMeTxId: buyMeDoc._id.toString(),
-          total: parsedAmount
-        };
-
-        updatedExpensesData = {
-          fuel: currentExpenses.fuel,
-          food: [...currentExpenses.food, cibusPurchase],
-          other: currentExpenses.other
-        };
-
-        try {
-          const updateOpts = { upsert: true, new: true };
-          if (session) updateOpts.session = session;
-          await ExpensesData.findOneAndUpdate(
-              { username, month: cibusMonth },
-              { $set: { data: updatedExpensesData } },
-              updateOpts
-          );
-        } catch (expensesErr) {
-          // Manual rollback for standalone MongoDB when no replica-set session is active
-          if (!session && createdBuyMeTx) {
-            await BuyMeTransaction.deleteOne({ _id: createdBuyMeTx._id });
+        if (cardSource === 'cibus') {
+          const { data: currentExpenses, availableCibus } = await getCibusMonthSummary(user, cibusMonth, session);
+          if (parsedAmount > availableCibus + 0.001) {
+            const err = new Error(`Insufficient Cibus balance for ${cibusMonth}. Available: ₪${availableCibus.toFixed(2)}`);
+            err.statusCode = 400;
+            throw err;
           }
-          throw expensesErr;
+
+          const cardDoc = new BuyMeCard({
+            username,
+            name: cardName,
+            initialAmount: parsedAmount,
+            date,
+            expirationDate: cleanExpDate,
+            source: 'cibus',
+            cibusMonth,
+            linkedCibusTransactionId: cibusTxId,
+            personalCost,
+            cibusContribution,
+            cibusCompanyShareAtTime: companyShare,
+            ...(idempotencyKey ? { idempotencyKey } : {})
+          });
+          await cardDoc.save(session ? { session } : {});
+          createdCard = cardDoc.toObject();
+
+          const cibusPurchase = {
+            id: cibusTxId,
+            date,
+            description: cardName,
+            isCibus: true,
+            isBuyMeTopUp: true,
+            transactionType: 'buyme_topup',
+            linkedBuyMeCardId: cardDoc._id.toString(),
+            total: parsedAmount
+          };
+
+          updatedExpensesData = {
+            fuel: currentExpenses.fuel,
+            food: [...currentExpenses.food, cibusPurchase],
+            other: currentExpenses.other
+          };
+
+          try {
+            const updateOpts = { upsert: true, new: true };
+            if (session) updateOpts.session = session;
+            await ExpensesData.findOneAndUpdate(
+                { username, month: cibusMonth },
+                { $set: { data: updatedExpensesData } },
+                updateOpts
+            );
+          } catch (expensesErr) {
+            if (!session && createdCard) {
+              await BuyMeCard.deleteOne({ _id: createdCard._id });
+            }
+            throw expensesErr;
+          }
+        } else {
+          const cardDoc = new BuyMeCard({
+            username,
+            name: cardName,
+            initialAmount: parsedAmount,
+            date,
+            expirationDate: cleanExpDate,
+            source: 'manual',
+            cibusMonth: null,
+            linkedCibusTransactionId: null,
+            personalCost: 0,
+            cibusContribution: 0,
+            cibusCompanyShareAtTime: null,
+            ...(idempotencyKey ? { idempotencyKey } : {})
+          });
+          await cardDoc.save(session ? { session } : {});
+          createdCard = cardDoc.toObject();
         }
       });
 
-      const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-      const { summary, monthly } = computeBuyMeSummary(allTxs, cibusMonth);
-      const { availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, cibusMonth);
-
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
       return {
         status: 200,
         body: {
-          success: true,
-          transaction: createdBuyMeTx,
-          expensesData: updatedExpensesData,
+          ...payload,
+          card: createdCard,
           cibusMonth,
-          summary,
-          monthly,
-          cibus: {
-            month: cibusMonth,
-            budget,
-            spent: cibusSpent,
-            available: availableCibus,
-            companyShare
-          },
-          transactions: allTxs
+          expensesData: updatedExpensesData
         }
       };
     });
@@ -627,10 +878,214 @@ router.post('/api/buyme/:username/topup', async (req, res) => {
   }
 });
 
-// BuyMe Withdrawal / Spending (Does NOT modify historical Cibus transactions)
-router.post('/api/buyme/:username/withdraw', async (req, res) => {
-  const { username } = req.params;
-  const { amount, date, description, month } = req.body;
+// PUT Update an Individual BuyMe Card (name, expirationDate, date, initialAmount)
+router.put('/api/buyme/:username/cards/:cardId', async (req, res) => {
+  const { username, cardId } = req.params;
+  const { name, expirationDate, date, initialAmount, month } = req.body;
+
+  try {
+    const result = await withUserLock(username, async () => {
+      const user = await User.findOne({ username });
+      if (!user) return { status: 404, body: { success: false, message: 'User not found.' } };
+      if (!user.buyMeEnabled) {
+        return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
+      }
+
+      const card = await BuyMeCard.findOne({ _id: cardId, username });
+      if (!card) return { status: 404, body: { success: false, message: 'BuyMe card not found.' } };
+
+      const nextName = (name !== undefined && String(name).trim()) ? String(name).trim() : card.name;
+      const nextDate = date !== undefined ? date : card.date;
+      if (!isValidDateStr(nextDate)) {
+        return { status: 400, body: { success: false, message: 'A valid date (YYYY-MM-DD) is required.' } };
+      }
+
+      const nextExpDate = expirationDate === undefined
+          ? card.expirationDate
+          : (expirationDate && String(expirationDate).trim() ? String(expirationDate).trim() : null);
+      if (nextExpDate && !isValidDateStr(nextExpDate)) {
+        return { status: 400, body: { success: false, message: 'Expiration date must be in YYYY-MM-DD format.' } };
+      }
+
+      const nextAmount = initialAmount !== undefined ? roundMoney(initialAmount) : roundMoney(card.initialAmount);
+      if (!nextAmount || nextAmount <= 0 || isNaN(nextAmount)) {
+        return { status: 400, body: { success: false, message: 'Card initial amount must be greater than 0.' } };
+      }
+
+      // Ensure card balance doesn't go negative after editing initialAmount
+      const cardTxs = await BuyMeCardTransaction.find({ username, cardId: card._id }).lean();
+      let spent = 0;
+      let adj = 0;
+      for (const tx of cardTxs) {
+        if (tx.type === 'withdrawal') spent += Number(tx.amount || 0);
+        if (tx.type === 'adjustment') adj += Number(tx.amount || 0);
+      }
+      if (roundMoney(nextAmount - spent + adj) < -0.001) {
+        return {
+          status: 400,
+          body: {
+            success: false,
+            message: `Initial amount cannot be less than net spent (₪${roundMoney(spent - adj).toFixed(2)}).`
+          }
+        };
+      }
+
+      const affectedCibusMonths = [];
+
+      await runWithOptionalTransaction(async (session) => {
+        if (card.source === 'cibus') {
+          const oldMonth = card.cibusMonth;
+          const newMonth = nextDate.slice(0, 7);
+          const share = card.cibusCompanyShareAtTime ?? Number(user.cibusCompanyShare ?? 66.67);
+          const personalCost = roundMoney(nextAmount * ((100 - share) / 100));
+          const cibusContribution = roundMoney(nextAmount - personalCost);
+
+          const { data: targetExpenses, availableCibus } = await getCibusMonthSummary(user, newMonth, session);
+          const effectiveAvailable = oldMonth === newMonth
+              ? roundMoney(availableCibus + Number(card.initialAmount))
+              : availableCibus;
+
+          if (nextAmount > effectiveAvailable + 0.001) {
+            const err = new Error(`Insufficient Cibus balance for ${newMonth}. Available: ₪${effectiveAvailable.toFixed(2)}`);
+            err.statusCode = 400;
+            throw err;
+          }
+
+          const linkedId = card.linkedCibusTransactionId || generateTxId();
+          const updateOpts = { upsert: true, new: true };
+          if (session) updateOpts.session = session;
+
+          if (oldMonth && oldMonth !== newMonth) {
+            const { data: oldExpenses } = await getCibusMonthSummary(user, oldMonth, session);
+            const cleanedOld = {
+              ...oldExpenses,
+              food: oldExpenses.food.filter(
+                  (f) => f.id !== linkedId && f.linkedBuyMeCardId !== cardId
+              )
+            };
+            await ExpensesData.findOneAndUpdate(
+                { username, month: oldMonth },
+                { $set: { data: cleanedOld } },
+                updateOpts
+            );
+            affectedCibusMonths.push(oldMonth);
+          }
+
+          const filteredTargetFood = targetExpenses.food.filter(
+              (f) => f.id !== linkedId && f.linkedBuyMeCardId !== cardId
+          );
+          const updatedCibusEntry = {
+            id: linkedId,
+            date: nextDate,
+            description: nextName,
+            isCibus: true,
+            isBuyMeTopUp: true,
+            transactionType: 'buyme_topup',
+            linkedBuyMeCardId: cardId,
+            total: nextAmount
+          };
+          await ExpensesData.findOneAndUpdate(
+              { username, month: newMonth },
+              { $set: { data: { ...targetExpenses, food: [...filteredTargetFood, updatedCibusEntry] } } },
+              updateOpts
+          );
+          affectedCibusMonths.push(newMonth);
+
+          card.cibusMonth = newMonth;
+          card.linkedCibusTransactionId = linkedId;
+          card.personalCost = personalCost;
+          card.cibusContribution = cibusContribution;
+        }
+
+        card.name = nextName;
+        card.date = nextDate;
+        card.expirationDate = nextExpDate;
+        card.initialAmount = nextAmount;
+        await card.save(session ? { session } : {});
+      });
+
+      const targetMonth = month || card.cibusMonth || nextDate.slice(0, 7);
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+      return {
+        status: 200,
+        body: {
+          ...payload,
+          affectedCibusMonths
+        }
+      };
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    res.status(err.statusCode || 500).json({ success: false, message: err.message });
+  }
+});
+
+// DELETE an Individual BuyMe Card (Atomically deletes its card transactions & linked Cibus purchase)
+router.delete('/api/buyme/:username/cards/:cardId', async (req, res) => {
+  const { username, cardId } = req.params;
+  const targetMonthParam = req.query.month;
+
+  try {
+    const result = await withUserLock(username, async () => {
+      const user = await User.findOne({ username });
+      if (!user) return { status: 404, body: { success: false, message: 'User not found.' } };
+      if (!user.buyMeEnabled) {
+        return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
+      }
+
+      const card = await BuyMeCard.findOne({ _id: cardId, username });
+      if (!card) return { status: 404, body: { success: false, message: 'BuyMe card not found.' } };
+
+      const affectedCibusMonth = card.source === 'cibus' ? card.cibusMonth : null;
+
+      await runWithOptionalTransaction(async (session) => {
+        if (affectedCibusMonth) {
+          const { data: monthExpenses } = await getCibusMonthSummary(user, affectedCibusMonth, session);
+          const updatedFood = monthExpenses.food.filter(
+              (f) => f.id !== card.linkedCibusTransactionId && f.linkedBuyMeCardId !== cardId
+          );
+          const updateOpts = { upsert: true, new: true };
+          if (session) updateOpts.session = session;
+          await ExpensesData.findOneAndUpdate(
+              { username, month: affectedCibusMonth },
+              { $set: { data: { ...monthExpenses, food: updatedFood } } },
+              updateOpts
+          );
+        }
+
+        const delTxs = BuyMeCardTransaction.deleteMany({ username, cardId: card._id });
+        const delCard = BuyMeCard.deleteOne({ _id: card._id, username });
+        if (session) {
+          delTxs.session(session);
+          delCard.session(session);
+        }
+        await delTxs;
+        await delCard;
+      });
+
+      const now = new Date();
+      const targetMonth = targetMonthParam || affectedCibusMonth || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+      return {
+        status: 200,
+        body: {
+          ...payload,
+          affectedCibusMonth
+        }
+      };
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// POST Spend from a Specific Active BuyMe Card
+router.post('/api/buyme/:username/cards/:cardId/spend', async (req, res) => {
+  const { username, cardId } = req.params;
+  const { amount, date, description, idempotencyKey, month } = req.body;
 
   try {
     const result = await withUserLock(username, async () => {
@@ -642,50 +1097,70 @@ router.post('/api/buyme/:username/withdraw', async (req, res) => {
 
       const parsedAmount = roundMoney(amount);
       if (!parsedAmount || parsedAmount <= 0 || isNaN(parsedAmount)) {
-        return { status: 400, body: { success: false, message: 'Withdrawal amount must be greater than 0.' } };
+        return { status: 400, body: { success: false, message: 'Spending amount must be greater than 0.' } };
       }
-      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      if (!isValidDateStr(date)) {
         return { status: 400, body: { success: false, message: 'A valid date (YYYY-MM-DD) is required.' } };
       }
 
-      const existingTxs = await BuyMeTransaction.find({ username }).lean();
-      const { summary: currentSummary } = computeBuyMeSummary(existingTxs);
+      const targetMonth = month || date.slice(0, 7);
 
-      if (parsedAmount > currentSummary.currentBalance + 0.001) {
+      // Idempotency check
+      if (idempotencyKey) {
+        const existingTx = await BuyMeCardTransaction.findOne({ username, idempotencyKey }).lean();
+        if (existingTx) {
+          const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+          return { status: 200, body: { ...payload, duplicate: true, transaction: existingTx } };
+        }
+      }
+
+      const card = await BuyMeCard.findOne({ _id: cardId, username }).lean();
+      if (!card) {
+        return { status: 404, body: { success: false, message: 'Selected BuyMe card was not found.' } };
+      }
+
+      if (isCardExpired(card.expirationDate)) {
+        return { status: 400, body: { success: false, message: 'This card has expired and cannot be used for spending.' } };
+      }
+
+      const cardTxs = await BuyMeCardTransaction.find({ username, cardId: card._id }).lean();
+      let spent = 0;
+      let adj = 0;
+      for (const t of cardTxs) {
+        if (t.type === 'withdrawal') spent += Number(t.amount || 0);
+        if (t.type === 'adjustment') adj += Number(t.amount || 0);
+      }
+      const cardRemaining = roundMoney(card.initialAmount - spent + adj);
+
+      if (cardRemaining <= 0) {
+        return { status: 400, body: { success: false, message: 'This card is already fully used.' } };
+      }
+      if (parsedAmount > cardRemaining + 0.001) {
         return {
           status: 400,
           body: {
             success: false,
-            message: `Insufficient BuyMe balance. Available: ₪${currentSummary.currentBalance.toFixed(2)}`
+            message: `Insufficient funds on "${card.name || 'BuyMe Card'}". Available: ₪${cardRemaining.toFixed(2)}`
           }
         };
       }
 
-      const tx = new BuyMeTransaction({
+      const tx = await BuyMeCardTransaction.create({
         username,
+        cardId: card._id,
         type: 'withdrawal',
         amount: parsedAmount,
         date,
-        cibusMonth: null,
-        linkedCibusTransactionId: null,
-        personalCost: 0,
-        cibusContribution: 0,
-        description: (description && description.trim()) ? description.trim() : 'BuyMe Spending'
+        description: (description && String(description).trim()) ? String(description).trim() : 'BuyMe Spending',
+        ...(idempotencyKey ? { idempotencyKey } : {})
       });
-      await tx.save();
 
-      const targetMonth = month || date.slice(0, 7);
-      const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-      const { summary, monthly } = computeBuyMeSummary(allTxs, targetMonth);
-
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
       return {
         status: 200,
         body: {
-          success: true,
-          transaction: tx.toObject(),
-          summary,
-          monthly,
-          transactions: allTxs
+          ...payload,
+          transaction: tx.toObject()
         }
       };
     });
@@ -696,9 +1171,9 @@ router.post('/api/buyme/:username/withdraw', async (req, res) => {
   }
 });
 
-// BuyMe Balance Adjustment (Audit-trailed positive or negative correction)
-router.post('/api/buyme/:username/adjust', async (req, res) => {
-  const { username } = req.params;
+// POST Adjust a Specific BuyMe Card Balance
+router.post('/api/buyme/:username/cards/:cardId/adjust', async (req, res) => {
+  const { username, cardId } = req.params;
   const { amount, date, description, month } = req.body;
 
   try {
@@ -713,50 +1188,44 @@ router.post('/api/buyme/:username/adjust', async (req, res) => {
       if (!parsedAmount || parsedAmount === 0 || isNaN(parsedAmount)) {
         return { status: 400, body: { success: false, message: 'Adjustment amount must be non-zero.' } };
       }
-      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      if (!isValidDateStr(date)) {
         return { status: 400, body: { success: false, message: 'A valid date (YYYY-MM-DD) is required.' } };
       }
 
-      const existingTxs = await BuyMeTransaction.find({ username }).lean();
-      const { summary: currentSummary } = computeBuyMeSummary(existingTxs);
+      const card = await BuyMeCard.findOne({ _id: cardId, username }).lean();
+      if (!card) return { status: 404, body: { success: false, message: 'BuyMe card not found.' } };
 
-      if (currentSummary.currentBalance + parsedAmount < -0.001) {
+      const cardTxs = await BuyMeCardTransaction.find({ username, cardId: card._id }).lean();
+      let spent = 0;
+      let adj = 0;
+      for (const t of cardTxs) {
+        if (t.type === 'withdrawal') spent += Number(t.amount || 0);
+        if (t.type === 'adjustment') adj += Number(t.amount || 0);
+      }
+      const cardRemaining = roundMoney(card.initialAmount - spent + adj);
+
+      if (cardRemaining + parsedAmount < -0.001) {
         return {
           status: 400,
           body: {
             success: false,
-            message: `Adjustment would result in a negative balance. Current balance: ₪${currentSummary.currentBalance.toFixed(2)}`
+            message: `Adjustment would result in a negative balance on this card. Available: ₪${cardRemaining.toFixed(2)}`
           }
         };
       }
 
-      const tx = new BuyMeTransaction({
+      const tx = await BuyMeCardTransaction.create({
         username,
+        cardId: card._id,
         type: 'adjustment',
         amount: parsedAmount,
         date,
-        cibusMonth: null,
-        linkedCibusTransactionId: null,
-        personalCost: 0,
-        cibusContribution: 0,
-        description: (description && description.trim()) ? description.trim() : 'Balance Adjustment'
+        description: (description && String(description).trim()) ? String(description).trim() : 'Balance Correction'
       });
-      await tx.save();
 
       const targetMonth = month || date.slice(0, 7);
-      const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-      const { summary, monthly } = computeBuyMeSummary(allTxs, targetMonth);
-
-      return {
-        status: 200,
-        body: {
-          success: true,
-          transaction: tx.toObject(),
-          summary,
-          monthly,
-          transactions: allTxs
-        }
-      };
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+      return { status: 200, body: { ...payload, transaction: tx.toObject() } };
     });
 
     res.status(result.status).json(result.body);
@@ -765,9 +1234,9 @@ router.post('/api/buyme/:username/adjust', async (req, res) => {
   }
 });
 
-// Edit BuyMe Transaction (Maintains linked Cibus transaction & balance integrity)
-router.put('/api/buyme/:username/transactions/:id', async (req, res) => {
-  const { username, id } = req.params;
+// PUT Edit a BuyMe Card Spending / Adjustment Transaction
+router.put('/api/buyme/:username/transactions/:txId', async (req, res) => {
+  const { username, txId } = req.params;
   const { amount, date, description, month } = req.body;
 
   try {
@@ -778,146 +1247,58 @@ router.put('/api/buyme/:username/transactions/:id', async (req, res) => {
         return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
       }
 
-      const existingTx = await BuyMeTransaction.findOne({ _id: id, username });
-      if (!existingTx) return { status: 404, body: { success: false, message: 'Transaction not found.' } };
+      const tx = await BuyMeCardTransaction.findOne({ _id: txId, username });
+      if (!tx) return { status: 404, body: { success: false, message: 'Transaction not found.' } };
 
       const parsedAmount = roundMoney(amount);
-      if (isNaN(parsedAmount) || (existingTx.type === 'adjustment' ? parsedAmount === 0 : parsedAmount <= 0)) {
+      if (isNaN(parsedAmount) || (tx.type === 'adjustment' ? parsedAmount === 0 : parsedAmount <= 0)) {
         return { status: 400, body: { success: false, message: 'Invalid transaction amount.' } };
       }
-      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      if (!isValidDateStr(date)) {
         return { status: 400, body: { success: false, message: 'A valid date (YYYY-MM-DD) is required.' } };
       }
 
-      // Validate that BuyMe balance won't become negative after edit
-      const allTxsBefore = await BuyMeTransaction.find({ username }).lean();
-      const simulatedTxs = allTxsBefore.map((t) =>
-          t._id.toString() === id ? { ...t, amount: parsedAmount } : t
-      );
-      const { summary: simulatedSummary } = computeBuyMeSummary(simulatedTxs);
-      if (simulatedSummary.currentBalance < -0.001) {
-        return {
-          status: 400,
-          body: { success: false, message: 'This edit would result in a negative BuyMe balance.' }
-        };
+      if (tx.cardId) {
+        const card = await BuyMeCard.findOne({ _id: tx.cardId, username }).lean();
+        if (!card) return { status: 404, body: { success: false, message: 'Associated card not found.' } };
+
+        const allCardTxs = await BuyMeCardTransaction.find({ username, cardId: tx.cardId }).lean();
+        let spent = 0;
+        let adj = 0;
+        for (const item of allCardTxs) {
+          const effectiveAmt = item._id.toString() === txId ? parsedAmount : Number(item.amount || 0);
+          if (item.type === 'withdrawal') spent += effectiveAmt;
+          if (item.type === 'adjustment') adj += effectiveAmt;
+        }
+        if (roundMoney(card.initialAmount - spent + adj) < -0.001) {
+          return {
+            status: 400,
+            body: { success: false, message: 'This edit exceeds the available balance on the associated card.' }
+          };
+        }
       }
 
-      const nextDescription = (description !== undefined && description.trim())
-          ? description.trim()
-          : existingTx.description;
+      tx.amount = parsedAmount;
+      tx.date = date;
+      if (description !== undefined) {
+        tx.description = String(description).trim() || tx.description;
+      }
+      await tx.save();
 
-      let affectedCibusMonths = [];
-
-      await runWithOptionalTransaction(async (session) => {
-        if (existingTx.type === 'deposit') {
-          const oldMonth = existingTx.cibusMonth;
-          const newMonth = date.slice(0, 7);
-          const share = existingTx.cibusCompanyShareAtTime ?? Number(user.cibusCompanyShare ?? 66.67);
-          const personalCost = roundMoney(parsedAmount * ((100 - share) / 100));
-          const cibusContribution = roundMoney(parsedAmount - personalCost);
-
-          // Check Cibus budget availability in target month
-          const { data: targetExpenses, availableCibus } = await getCibusMonthSummary(user, newMonth, session);
-          const effectiveAvailable = oldMonth === newMonth
-              ? roundMoney(availableCibus + Number(existingTx.amount))
-              : availableCibus;
-
-          if (parsedAmount > effectiveAvailable + 0.001) {
-            const err = new Error(`Insufficient Cibus balance for ${newMonth}. Available: ₪${effectiveAvailable.toFixed(2)}`);
-            err.statusCode = 400;
-            throw err;
-          }
-
-          const linkedId = existingTx.linkedCibusTransactionId || generateTxId();
-
-          // Update Cibus ExpensesData
-          const updateOpts = { upsert: true, new: true };
-          if (session) updateOpts.session = session;
-
-          if (oldMonth && oldMonth !== newMonth) {
-            const { data: oldExpenses } = await getCibusMonthSummary(user, oldMonth, session);
-            const cleanedOld = {
-              ...oldExpenses,
-              food: oldExpenses.food.filter((f) => f.id !== linkedId && f.linkedBuyMeTxId !== id)
-            };
-            await ExpensesData.findOneAndUpdate(
-                { username, month: oldMonth },
-                { $set: { data: cleanedOld } },
-                updateOpts
-            );
-            affectedCibusMonths.push(oldMonth);
-          }
-
-          const filteredTargetFood = targetExpenses.food.filter(
-              (f) => f.id !== linkedId && f.linkedBuyMeTxId !== id
-          );
-          const updatedCibusEntry = {
-            id: linkedId,
-            date,
-            description: nextDescription,
-            isCibus: true,
-            isBuyMeTopUp: true,
-            transactionType: 'buyme_topup',
-            linkedBuyMeTxId: id,
-            total: parsedAmount
-          };
-          await ExpensesData.findOneAndUpdate(
-              { username, month: newMonth },
-              { $set: { data: { ...targetExpenses, food: [...filteredTargetFood, updatedCibusEntry] } } },
-              updateOpts
-          );
-          affectedCibusMonths.push(newMonth);
-
-          existingTx.amount = parsedAmount;
-          existingTx.date = date;
-          existingTx.cibusMonth = newMonth;
-          existingTx.linkedCibusTransactionId = linkedId;
-          existingTx.personalCost = personalCost;
-          existingTx.cibusContribution = cibusContribution;
-          existingTx.description = nextDescription;
-          await existingTx.save(session ? { session } : {});
-        } else {
-          existingTx.amount = parsedAmount;
-          existingTx.date = date;
-          existingTx.description = nextDescription;
-          await existingTx.save(session ? { session } : {});
-        }
-      });
-
-      const targetMonth = month || existingTx.cibusMonth || date.slice(0, 7);
-      const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-      const { summary, monthly } = computeBuyMeSummary(allTxs, targetMonth);
-      const { availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, targetMonth);
-
-      return {
-        status: 200,
-        body: {
-          success: true,
-          transaction: existingTx.toObject(),
-          affectedCibusMonths,
-          summary,
-          monthly,
-          cibus: {
-            month: targetMonth,
-            budget,
-            spent: cibusSpent,
-            available: availableCibus,
-            companyShare: Number(user.cibusCompanyShare ?? 66.67)
-          },
-          transactions: allTxs
-        }
-      };
+      const targetMonth = month || date.slice(0, 7);
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+      return { status: 200, body: { ...payload, transaction: tx.toObject() } };
     });
 
     res.status(result.status).json(result.body);
   } catch (err) {
-    res.status(err.statusCode || 500).json({ success: false, message: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Delete BuyMe Transaction (Atomically removes linked Cibus purchase if deposit)
-router.delete('/api/buyme/:username/transactions/:id', async (req, res) => {
-  const { username, id } = req.params;
+// DELETE a BuyMe Card Spending / Adjustment Transaction
+router.delete('/api/buyme/:username/transactions/:txId', async (req, res) => {
+  const { username, txId } = req.params;
   const targetMonthParam = req.query.month;
 
   try {
@@ -928,68 +1309,38 @@ router.delete('/api/buyme/:username/transactions/:id', async (req, res) => {
         return { status: 403, body: { success: false, message: 'BuyMe feature is disabled.' } };
       }
 
-      const existingTx = await BuyMeTransaction.findOne({ _id: id, username });
-      if (!existingTx) return { status: 404, body: { success: false, message: 'Transaction not found.' } };
+      const tx = await BuyMeCardTransaction.findOne({ _id: txId, username });
+      if (!tx) return { status: 404, body: { success: false, message: 'Transaction not found.' } };
 
-      const allTxsBefore = await BuyMeTransaction.find({ username }).lean();
-      const remainingTxs = allTxsBefore.filter((t) => t._id.toString() !== id);
-      const { summary: simulatedSummary } = computeBuyMeSummary(remainingTxs);
-
-      if (simulatedSummary.currentBalance < -0.001) {
-        return {
-          status: 400,
-          body: {
-            success: false,
-            message: 'Cannot delete this transaction because it would result in a negative BuyMe balance.'
+      if (tx.cardId && tx.type === 'adjustment' && Number(tx.amount) > 0) {
+        const card = await BuyMeCard.findOne({ _id: tx.cardId, username }).lean();
+        if (card) {
+          const remainingTxs = await BuyMeCardTransaction.find({
+            username,
+            cardId: tx.cardId,
+            _id: { $ne: tx._id }
+          }).lean();
+          let spent = 0;
+          let adj = 0;
+          for (const item of remainingTxs) {
+            if (item.type === 'withdrawal') spent += Number(item.amount || 0);
+            if (item.type === 'adjustment') adj += Number(item.amount || 0);
           }
-        };
+          if (roundMoney(card.initialAmount - spent + adj) < -0.001) {
+            return {
+              status: 400,
+              body: { success: false, message: 'Cannot delete this adjustment because it would make the card balance negative.' }
+            };
+          }
+        }
       }
 
-      const affectedMonth = existingTx.cibusMonth;
-
-      await runWithOptionalTransaction(async (session) => {
-        if (existingTx.type === 'deposit' && existingTx.cibusMonth) {
-          const { data: monthExpenses } = await getCibusMonthSummary(user, existingTx.cibusMonth, session);
-          const updatedFood = monthExpenses.food.filter(
-              (f) => f.id !== existingTx.linkedCibusTransactionId && f.linkedBuyMeTxId !== id
-          );
-          const updateOpts = { upsert: true, new: true };
-          if (session) updateOpts.session = session;
-          await ExpensesData.findOneAndUpdate(
-              { username, month: existingTx.cibusMonth },
-              { $set: { data: { ...monthExpenses, food: updatedFood } } },
-              updateOpts
-          );
-        }
-
-        const deleteQuery = BuyMeTransaction.deleteOne({ _id: id, username });
-        if (session) deleteQuery.session(session);
-        await deleteQuery;
-      });
+      await BuyMeCardTransaction.deleteOne({ _id: tx._id, username });
 
       const now = new Date();
-      const targetMonth = targetMonthParam || affectedMonth || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-      const allTxs = await BuyMeTransaction.find({ username }).sort({ date: -1, createdAt: -1 }).lean();
-      const { summary, monthly } = computeBuyMeSummary(allTxs, targetMonth);
-      const { availableCibus, budget, cibusSpent } = await getCibusMonthSummary(user, targetMonth);
-
-      return {
-        status: 200,
-        body: {
-          success: true,
-          affectedCibusMonth: affectedMonth,
-          summary,
-          monthly,
-          cibus: {
-            month: targetMonth,
-            budget,
-            spent: cibusSpent,
-            available: availableCibus,
-            companyShare: Number(user.cibusCompanyShare ?? 66.67)
-          },
-          transactions: allTxs
-        }
-      };
+      const targetMonth = targetMonthParam || `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      const payload = await buildBuyMeDashboardPayload(user, targetMonth);
+      return { status: 200, body: payload };
     });
 
     res.status(result.status).json(result.body);

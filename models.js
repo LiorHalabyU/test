@@ -57,46 +57,91 @@ const SavedExpenseSchema = new mongoose.Schema({
   pricePerLiter: { type: Number } // fuel
 }, { timestamps: true });
 
+// Legacy single-balance model kept read-only for automatic safe migration
 const BuyMeTransactionSchema = new mongoose.Schema({
   username: { type: String, required: true },
   type: { type: String, required: true, enum: ['deposit', 'withdrawal', 'adjustment'] },
-  amount: { type: Number, required: true }, // Positive for deposit/withdrawal; signed (+/-) for adjustment
-  date: { type: String, required: true },   // YYYY-MM-DD
-  cibusMonth: { type: String, default: null }, // YYYY-MM (populated for Cibus-funded deposits)
+  amount: { type: Number, required: true },
+  date: { type: String, required: true },
+  cibusMonth: { type: String, default: null },
   linkedCibusTransactionId: { type: String, default: null },
   personalCost: { type: Number, default: 0 },
   cibusContribution: { type: Number, default: 0 },
   cibusCompanyShareAtTime: { type: Number, default: null },
   description: { type: String, default: '' },
-  idempotencyKey: { type: String, default: undefined }
+  idempotencyKey: { type: String, default: undefined },
+  migrated: { type: Boolean, default: false }
+}, { timestamps: true });
+
+// New Individual BuyMe Gift Card Model
+const BuyMeCardSchema = new mongoose.Schema({
+  username: { type: String, required: true },
+  name: { type: String, default: 'BuyMe Card' },
+  initialAmount: { type: Number, required: true },
+  date: { type: String, required: true }, // YYYY-MM-DD creation date
+  expirationDate: { type: String, default: null }, // Optional YYYY-MM-DD
+  source: { type: String, enum: ['cibus', 'manual'], default: 'cibus' },
+  cibusMonth: { type: String, default: null }, // YYYY-MM when funded by Cibus
+  linkedCibusTransactionId: { type: String, default: null },
+  personalCost: { type: Number, default: 0 },
+  cibusContribution: { type: Number, default: 0 },
+  cibusCompanyShareAtTime: { type: Number, default: null },
+  idempotencyKey: { type: String, default: undefined },
+  migratedFromTxId: { type: String, default: undefined }
+}, { timestamps: true });
+
+// New Card-Linked BuyMe Spending / Adjustment Transaction Model
+const BuyMeCardTransactionSchema = new mongoose.Schema({
+  username: { type: String, required: true },
+  cardId: { type: mongoose.Schema.Types.ObjectId, ref: 'BuyMeCard', default: null },
+  type: { type: String, required: true, enum: ['withdrawal', 'adjustment'] },
+  amount: { type: Number, required: true }, // Positive for withdrawal; signed (+/-) for adjustment
+  date: { type: String, required: true },   // YYYY-MM-DD
+  description: { type: String, default: '' },
+  idempotencyKey: { type: String, default: undefined },
+  isLegacyUnassigned: { type: Boolean, default: false },
+  migratedFromTxId: { type: String, default: undefined }
 }, { timestamps: true });
 
 MonthDataSchema.index({ username: 1, month: 1 }, { unique: true });
 ExpensesDataSchema.index({ username: 1, month: 1 }, { unique: true });
 SavedExpenseSchema.index({ username: 1, category: 1 });
-BuyMeTransactionSchema.index({ username: 1, date: -1, createdAt: -1 });
-BuyMeTransactionSchema.index({ username: 1, linkedCibusTransactionId: 1 });
-BuyMeTransactionSchema.index(
+
+BuyMeCardSchema.index({ username: 1, date: -1, createdAt: -1 });
+BuyMeCardSchema.index({ username: 1, linkedCibusTransactionId: 1 });
+BuyMeCardSchema.index(
     { username: 1, idempotencyKey: 1 },
-    {
-      unique: true,
-      partialFilterExpression: { idempotencyKey: { $type: 'string' } }
-    }
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
+BuyMeCardSchema.index(
+    { username: 1, migratedFromTxId: 1 },
+    { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
+);
+
+BuyMeCardTransactionSchema.index({ username: 1, cardId: 1, date: -1, createdAt: -1 });
+BuyMeCardTransactionSchema.index({ username: 1, date: -1, createdAt: -1 });
+BuyMeCardTransactionSchema.index(
+    { username: 1, idempotencyKey: 1 },
+    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
+BuyMeCardTransactionSchema.index(
+    { username: 1, migratedFromTxId: 1 },
+    { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
 );
 
 const BuyMeTransaction = mongoose.model('BuyMeTransaction', BuyMeTransactionSchema);
+const BuyMeCard = mongoose.model('BuyMeCard', BuyMeCardSchema);
+const BuyMeCardTransaction = mongoose.model('BuyMeCardTransaction', BuyMeCardTransactionSchema);
 
-// Automatically drops the old sparse index and builds the partial unique index on startup
-const syncBuyMeIndexes = () => {
-  BuyMeTransaction.syncIndexes().catch((err) => {
-    console.error('Failed to sync BuyMeTransaction indexes:', err.message);
-  });
+const syncIndexes = () => {
+  BuyMeCard.syncIndexes().catch((err) => console.error('Failed to sync BuyMeCard indexes:', err.message));
+  BuyMeCardTransaction.syncIndexes().catch((err) => console.error('Failed to sync BuyMeCardTransaction indexes:', err.message));
 };
 
 if (mongoose.connection.readyState === 1) {
-  syncBuyMeIndexes();
+  syncIndexes();
 } else {
-  mongoose.connection.once('open', syncBuyMeIndexes);
+  mongoose.connection.once('open', syncIndexes);
 }
 
 module.exports = {
@@ -104,5 +149,7 @@ module.exports = {
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
   SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema),
-  BuyMeTransaction
+  BuyMeTransaction,
+  BuyMeCard,
+  BuyMeCardTransaction
 };
