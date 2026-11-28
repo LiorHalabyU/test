@@ -646,9 +646,28 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
   try {
     await withUserLock(username, async () => {
       const existingDoc = await ExpensesData.findOne({ username, month });
+      const prevFuel = (existingDoc && existingDoc.data && existingDoc.data.fuel) ? existingDoc.data.fuel : [];
       const prevFood = (existingDoc && existingDoc.data && existingDoc.data.food) ? existingDoc.data.food : [];
-      const nextFood = (expensesData && expensesData.food) ? expensesData.food : [];
+      const prevOther = (existingDoc && existingDoc.data && existingDoc.data.other) ? existingDoc.data.other : [];
 
+      const prevFuelIds = new Set(prevFuel.map((item) => item.id));
+      const prevFoodIds = new Set(prevFood.map((item) => item.id));
+      const prevOtherIds = new Set(prevOther.map((item) => item.id));
+      const nowIso = new Date().toISOString();
+
+      // Stamp createdAt on any newly added item if not already provided, without modifying legacy items
+      const ensureCreatedAt = (items, prevIds) =>
+          Array.isArray(items)
+              ? items.map((item) => (!item.createdAt && !prevIds.has(item.id) ? { ...item, createdAt: nowIso } : item))
+              : [];
+
+      const normalizedExpensesData = {
+        fuel: ensureCreatedAt(expensesData && expensesData.fuel, prevFuelIds),
+        food: ensureCreatedAt(expensesData && expensesData.food, prevFoodIds),
+        other: ensureCreatedAt(expensesData && expensesData.other, prevOtherIds)
+      };
+
+      const nextFood = normalizedExpensesData.food;
       const nextIds = new Set(nextFood.map((item) => item.id));
       const removedBuyMeLinked = prevFood.filter(
           (item) => item.isBuyMeTopUp && !nextIds.has(item.id)
@@ -660,7 +679,7 @@ router.post('/api/expenses/:username/:month', async (req, res) => {
 
         await ExpensesData.findOneAndUpdate(
             { username, month },
-            { $set: { data: expensesData } },
+            { $set: { data: normalizedExpensesData } },
             updateOpts
         );
 
@@ -817,7 +836,8 @@ router.post('/api/buyme/:username/cards', async (req, res) => {
             isBuyMeTopUp: true,
             transactionType: 'buyme_topup',
             linkedBuyMeCardId: cardDoc._id.toString(),
-            total: parsedAmount
+            total: parsedAmount,
+            createdAt: cardDoc.createdAt ? cardDoc.createdAt.toISOString() : new Date().toISOString()
           };
 
           updatedExpensesData = {
@@ -955,8 +975,17 @@ router.put('/api/buyme/:username/cards/:cardId', async (req, res) => {
           const updateOpts = { upsert: true, new: true };
           if (session) updateOpts.session = session;
 
+          let existingCibusEntry = targetExpenses.food.find(
+              (f) => f.id === linkedId || f.linkedBuyMeCardId === cardId
+          );
+
           if (oldMonth && oldMonth !== newMonth) {
             const { data: oldExpenses } = await getCibusMonthSummary(user, oldMonth, session);
+            if (!existingCibusEntry) {
+              existingCibusEntry = oldExpenses.food.find(
+                  (f) => f.id === linkedId || f.linkedBuyMeCardId === cardId
+              );
+            }
             const cleanedOld = {
               ...oldExpenses,
               food: oldExpenses.food.filter(
@@ -982,7 +1011,9 @@ router.put('/api/buyme/:username/cards/:cardId', async (req, res) => {
             isBuyMeTopUp: true,
             transactionType: 'buyme_topup',
             linkedBuyMeCardId: cardId,
-            total: nextAmount
+            total: nextAmount,
+            createdAt: (existingCibusEntry && existingCibusEntry.createdAt)
+                || (card.createdAt ? new Date(card.createdAt).toISOString() : new Date().toISOString())
           };
           await ExpensesData.findOneAndUpdate(
               { username, month: newMonth },
