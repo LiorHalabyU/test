@@ -64,6 +64,15 @@ const isDateAfterWorkStart = (dateStr, workStartDate) => {
   return itemDate >= start;
 };
 
+const getCibusPortionFromFoodItem = (item) => {
+  if (!item || !item.isCibus) return 0;
+  const total = Number(item.total || 0);
+  if (typeof item.cibusAmount === 'number' && !Number.isNaN(item.cibusAmount)) {
+    return Math.max(0, Math.min(total, item.cibusAmount));
+  }
+  return total;
+};
+
 const getCibusMonthSummary = async (user, month, session = null) => {
   const query = ExpensesData.findOne({ username: user.username, month });
   if (session) query.session(session);
@@ -76,7 +85,7 @@ const getCibusMonthSummary = async (user, month, session = null) => {
   const cibusSpent = roundMoney(
       data.food
           .filter((item) => item.isCibus && isDateAfterWorkStart(item.date, user.workStartDate))
-          .reduce((sum, item) => sum + Number(item.total || 0), 0)
+          .reduce((sum, item) => sum + getCibusPortionFromFoodItem(item), 0)
   );
 
   const budget = Number(user.cibusMonthlyBudget ?? 900);
