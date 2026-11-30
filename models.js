@@ -51,10 +51,11 @@ const SavedExpenseSchema = new mongoose.Schema({
   templateName: { type: String, required: true },
   amount: { type: Number, required: true },
   // Category specific fields
-  description: { type: String }, // food, other
-  isCibus: { type: Boolean },    // food
-  station: { type: String },     // fuel
-  pricePerLiter: { type: Number } // fuel
+  description: { type: String },   // food, other
+  isCibus: { type: Boolean },      // food, other
+  isOutOfWork: { type: Boolean },  // other
+  station: { type: String },       // fuel
+  pricePerLiter: { type: Number }  // fuel
 }, { timestamps: true });
 
 // Legacy single-balance model kept read-only for automatic safe migration

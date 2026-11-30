@@ -64,7 +64,7 @@ const isDateAfterWorkStart = (dateStr, workStartDate) => {
   return itemDate >= start;
 };
 
-const getCibusPortionFromFoodItem = (item) => {
+const getCibusPortionFromItem = (item) => {
   if (!item || !item.isCibus) return 0;
   const total = Number(item.total || 0);
   if (typeof item.cibusAmount === 'number' && !Number.isNaN(item.cibusAmount)) {
@@ -82,11 +82,15 @@ const getCibusMonthSummary = async (user, month, session = null) => {
       ? { fuel: doc.data.fuel || [], food: doc.data.food || [], other: doc.data.other || [] }
       : { fuel: [], food: [], other: [] };
 
-  const cibusSpent = roundMoney(
-      data.food
-          .filter((item) => item.isCibus && isDateAfterWorkStart(item.date, user.workStartDate))
-          .reduce((sum, item) => sum + getCibusPortionFromFoodItem(item), 0)
-  );
+  const foodCibusSpent = data.food
+      .filter((item) => item.isCibus && isDateAfterWorkStart(item.date, user.workStartDate))
+      .reduce((sum, item) => sum + getCibusPortionFromItem(item), 0);
+
+  const otherCibusSpent = data.other
+      .filter((item) => item.isCibus && isDateAfterWorkStart(item.date, user.workStartDate))
+      .reduce((sum, item) => sum + getCibusPortionFromItem(item), 0);
+
+  const cibusSpent = roundMoney(foodCibusSpent + otherCibusSpent);
 
   const budget = Number(user.cibusMonthlyBudget ?? 900);
   const availableCibus = roundMoney(Math.max(0, budget - cibusSpent));
