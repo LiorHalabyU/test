@@ -491,6 +491,36 @@ router.post('/api/auth/login', async (req, res) => {
   }
 });
 
+router.get('/api/auth/preferences/:username', async (req, res) => {
+  try {
+    const user = await User.findOne({ username: req.params.username });
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      theme: user.theme || 'light',
+      viewMode: user.viewMode || 'list',
+      defaultStartTime: user.defaultStartTime || '09:00',
+      defaultEndTime: user.defaultEndTime || '18:00',
+      workdayHours: user.workdayHours || defaultWorkdayHours,
+      workStartDate: user.workStartDate || '',
+      cibusCompanyShare: user.cibusCompanyShare ?? 66.67,
+      cibusMonthlyBudget: user.cibusMonthlyBudget ?? 900,
+      defaultMealPrice: user.defaultMealPrice ?? 45,
+      buyMeEnabled: Boolean(user.buyMeEnabled),
+      leaveSettings: user.leaveSettings || {
+        annualVacationEntitlement: 15,
+        annualSickEntitlement: 12,
+        halfVacationDayDeduction: 0.5,
+        halfHolidayVacationDeduction: 0.5
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 router.post('/api/auth/leave-settings', async (req, res) => {
   try {
     const { username, leaveSettings } = req.body;
