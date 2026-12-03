@@ -9,8 +9,8 @@ const defaultWorkdayHours = {
 };
 
 const UserSchema = new mongoose.Schema({
-  username: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
+  username: { type: String, required: true, unique: true, trim: true },
+  password: { type: String, required: true, select: false },
   theme: { type: String, default: 'light' },
   viewMode: { type: String, default: 'list' },
   defaultStartTime: { type: String, default: '09:00' },
@@ -50,7 +50,6 @@ const SavedExpenseSchema = new mongoose.Schema({
   category: { type: String, required: true, enum: ['food', 'fuel', 'other'] },
   templateName: { type: String, required: true },
   amount: { type: Number, required: true },
-  // Category specific fields
   description: { type: String },   // food, other
   isCibus: { type: Boolean },      // food, other
   isOutOfWork: { type: Boolean },  // other
@@ -74,7 +73,7 @@ const BuyMeTransactionSchema = new mongoose.Schema({
   migrated: { type: Boolean, default: false }
 }, { timestamps: true });
 
-// New Individual BuyMe Gift Card Model
+// Individual BuyMe Gift Card Model
 const BuyMeCardSchema = new mongoose.Schema({
   username: { type: String, required: true },
   name: { type: String, default: 'BuyMe Card' },
@@ -91,7 +90,7 @@ const BuyMeCardSchema = new mongoose.Schema({
   migratedFromTxId: { type: String, default: undefined }
 }, { timestamps: true });
 
-// New Card-Linked BuyMe Spending / Adjustment Transaction Model
+// Card-Linked BuyMe Spending / Adjustment Transaction Model
 const BuyMeCardTransactionSchema = new mongoose.Schema({
   username: { type: String, required: true },
   cardId: { type: mongoose.Schema.Types.ObjectId, ref: 'BuyMeCard', default: null },
@@ -111,23 +110,23 @@ SavedExpenseSchema.index({ username: 1, category: 1 });
 BuyMeCardSchema.index({ username: 1, date: -1, createdAt: -1 });
 BuyMeCardSchema.index({ username: 1, linkedCibusTransactionId: 1 });
 BuyMeCardSchema.index(
-    { username: 1, idempotencyKey: 1 },
-    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+  { username: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
 );
 BuyMeCardSchema.index(
-    { username: 1, migratedFromTxId: 1 },
-    { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
+  { username: 1, migratedFromTxId: 1 },
+  { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
 );
 
 BuyMeCardTransactionSchema.index({ username: 1, cardId: 1, date: -1, createdAt: -1 });
 BuyMeCardTransactionSchema.index({ username: 1, date: -1, createdAt: -1 });
 BuyMeCardTransactionSchema.index(
-    { username: 1, idempotencyKey: 1 },
-    { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+  { username: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
 );
 BuyMeCardTransactionSchema.index(
-    { username: 1, migratedFromTxId: 1 },
-    { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
+  { username: 1, migratedFromTxId: 1 },
+  { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
 );
 
 const BuyMeTransaction = mongoose.model('BuyMeTransaction', BuyMeTransactionSchema);
@@ -146,6 +145,7 @@ if (mongoose.connection.readyState === 1) {
 }
 
 module.exports = {
+  defaultWorkdayHours,
   User: mongoose.model('User', UserSchema),
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
