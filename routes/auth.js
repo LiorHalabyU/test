@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { User, defaultWorkdayHours } = require('../models');
+const { User, defaultWorkdayHours, defaultNavShortcuts } = require('../models');
 const { hashPassword, verifyPassword } = require('../utils/password');
 const { isPlainString, formatUserProfile, DEFAULT_LEAVE_SETTINGS } = require('../utils/validators');
 const { signAuthToken, setAuthCookie, clearAuthCookie, requireAuth } = require('../middleware/auth');
@@ -40,7 +40,10 @@ router.post('/register', authRateLimiter, async (req, res, next) => {
       cibusMonthlyBudget: 900,
       defaultMealPrice: 45,
       buyMeEnabled: false,
-      leaveSettings: DEFAULT_LEAVE_SETTINGS
+      leaveSettings: DEFAULT_LEAVE_SETTINGS,
+      navShortcuts: defaultNavShortcuts,
+      onboardingCompleted: false,
+      onboardingCompletedAt: null
     });
     await user.save();
 

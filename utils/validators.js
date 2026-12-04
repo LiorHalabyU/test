@@ -7,6 +7,13 @@ const DEFAULT_LEAVE_SETTINGS = {
   halfVacationDayDeduction: 0.5,
   halfHolidayVacationDeduction: 0.5
 };
+const DEFAULT_NAV_SHORTCUTS = {
+  search: true,
+  leaveBalance: true,
+  notifications: true
+};
+
+const NAV_SHORTCUT_KEYS = ['search', 'leaveBalance', 'notifications'];
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -39,6 +46,13 @@ const stripDangerousKeys = (obj) => {
   return clean;
 };
 
+// Existing users without navShortcuts in DB default to all three shortcuts enabled
+const normalizeNavShortcuts = (raw) => ({
+  search: raw && typeof raw.search === 'boolean' ? raw.search : DEFAULT_NAV_SHORTCUTS.search,
+  leaveBalance: raw && typeof raw.leaveBalance === 'boolean' ? raw.leaveBalance : DEFAULT_NAV_SHORTCUTS.leaveBalance,
+  notifications: raw && typeof raw.notifications === 'boolean' ? raw.notifications : DEFAULT_NAV_SHORTCUTS.notifications
+});
+
 const formatUserProfile = (user) => ({
   username: user.username,
   theme: user.theme || 'light',
@@ -51,7 +65,11 @@ const formatUserProfile = (user) => ({
   cibusMonthlyBudget: user.cibusMonthlyBudget ?? 900,
   defaultMealPrice: user.defaultMealPrice ?? 45,
   buyMeEnabled: Boolean(user.buyMeEnabled),
-  leaveSettings: user.leaveSettings || DEFAULT_LEAVE_SETTINGS
+  leaveSettings: user.leaveSettings || DEFAULT_LEAVE_SETTINGS,
+  navShortcuts: normalizeNavShortcuts(user.navShortcuts),
+  // Existing users without onboardingCompleted in DB are treated as already onboarded
+  onboardingCompleted: user.onboardingCompleted !== false,
+  onboardingCompletedAt: user.onboardingCompletedAt || null
 });
 
 const sanitizeDayPayload = (dayNumber, raw = {}) => {
@@ -208,6 +226,34 @@ const sanitizePreferencesPatch = (body = {}) => {
     update.leaveSettings = cleanLeave;
   }
 
+  if (body.navShortcuts !== undefined) {
+    const ns = body.navShortcuts;
+    if (!ns || typeof ns !== 'object' || Array.isArray(ns)) {
+      return { error: 'Invalid navShortcuts.' };
+    }
+    let providedCount = 0;
+    for (const key of NAV_SHORTCUT_KEYS) {
+      if (ns[key] !== undefined) {
+        if (typeof ns[key] !== 'boolean') {
+          return { error: `Invalid navShortcuts value for ${key}.` };
+        }
+        update[`navShortcuts.${key}`] = ns[key];
+        providedCount += 1;
+      }
+    }
+    if (providedCount === 0) {
+      return { error: 'Invalid navShortcuts.' };
+    }
+  }
+
+  if (body.onboardingCompleted !== undefined) {
+    if (body.onboardingCompleted !== true) {
+      return { error: 'onboardingCompleted can only be set to true.' };
+    }
+    update.onboardingCompleted = true;
+    update.onboardingCompletedAt = new Date();
+  }
+
   if (Object.keys(update).length === 0) {
     return { error: 'No valid preference fields provided.' };
   }
@@ -255,6 +301,7 @@ const sanitizeSavedExpensePayload = (body = {}) => {
 module.exports = {
   DEFAULT_WORKDAY_HOURS,
   DEFAULT_LEAVE_SETTINGS,
+  DEFAULT_NAV_SHORTCUTS,
   roundMoney,
   isPlainString,
   isValidMonthStr,
@@ -262,6 +309,7 @@ module.exports = {
   isValidTimeStr,
   isValidObjectId,
   stripDangerousKeys,
+  normalizeNavShortcuts,
   formatUserProfile,
   sanitizeDayPayload,
   sanitizePreferencesPatch,

@@ -8,6 +8,12 @@ const defaultWorkdayHours = {
   4: 9  // Thursday
 };
 
+const defaultNavShortcuts = {
+  search: true,
+  leaveBalance: true,
+  notifications: true
+};
+
 const UserSchema = new mongoose.Schema({
   username: { type: String, required: true, unique: true, trim: true },
   password: { type: String, required: true, select: false },
@@ -27,6 +33,15 @@ const UserSchema = new mongoose.Schema({
     halfVacationDayDeduction: { type: Number, default: 0.5 },
     halfHolidayVacationDeduction: { type: Number, default: 0.5 }
   },
+  navShortcuts: {
+    search: { type: Boolean, default: true },
+    leaveBalance: { type: Boolean, default: true },
+    notifications: { type: Boolean, default: true }
+  },
+  // Defaults to true so pre-existing users without this field skip first-time onboarding.
+  // Newly registered users explicitly start with onboardingCompleted: false in routes/auth.js.
+  onboardingCompleted: { type: Boolean, default: true },
+  onboardingCompletedAt: { type: Date, default: null },
   // Apple Shortcuts quick-punch scoped token (hashed at rest, hidden by default)
   shortcutTokenId: { type: String, default: null, select: false },
   shortcutTokenHash: { type: String, default: null, select: false },
@@ -156,6 +171,7 @@ if (mongoose.connection.readyState === 1) {
 
 module.exports = {
   defaultWorkdayHours,
+  defaultNavShortcuts,
   User,
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
