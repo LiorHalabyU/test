@@ -26,7 +26,11 @@ const UserSchema = new mongoose.Schema({
     annualSickEntitlement: { type: Number, default: 12 },
     halfVacationDayDeduction: { type: Number, default: 0.5 },
     halfHolidayVacationDeduction: { type: Number, default: 0.5 }
-  }
+  },
+  // Apple Shortcuts quick-punch scoped token (hashed at rest, hidden by default)
+  shortcutTokenId: { type: String, default: null, select: false },
+  shortcutTokenHash: { type: String, default: null, select: false },
+  shortcutTokenCreatedAt: { type: Date, default: null }
 });
 
 const MonthDataSchema = new mongoose.Schema({
@@ -103,6 +107,10 @@ const BuyMeCardTransactionSchema = new mongoose.Schema({
   migratedFromTxId: { type: String, default: undefined }
 }, { timestamps: true });
 
+UserSchema.index(
+  { shortcutTokenId: 1 },
+  { unique: true, partialFilterExpression: { shortcutTokenId: { $type: 'string' } } }
+);
 MonthDataSchema.index({ username: 1, month: 1 }, { unique: true });
 ExpensesDataSchema.index({ username: 1, month: 1 }, { unique: true });
 SavedExpenseSchema.index({ username: 1, category: 1 });
@@ -129,11 +137,13 @@ BuyMeCardTransactionSchema.index(
   { unique: true, partialFilterExpression: { migratedFromTxId: { $type: 'string' } } }
 );
 
+const User = mongoose.model('User', UserSchema);
 const BuyMeTransaction = mongoose.model('BuyMeTransaction', BuyMeTransactionSchema);
 const BuyMeCard = mongoose.model('BuyMeCard', BuyMeCardSchema);
 const BuyMeCardTransaction = mongoose.model('BuyMeCardTransaction', BuyMeCardTransactionSchema);
 
 const syncIndexes = () => {
+  User.syncIndexes().catch((err) => console.error('Failed to sync User indexes:', err.message));
   BuyMeCard.syncIndexes().catch((err) => console.error('Failed to sync BuyMeCard indexes:', err.message));
   BuyMeCardTransaction.syncIndexes().catch((err) => console.error('Failed to sync BuyMeCardTransaction indexes:', err.message));
 };
@@ -146,7 +156,7 @@ if (mongoose.connection.readyState === 1) {
 
 module.exports = {
   defaultWorkdayHours,
-  User: mongoose.model('User', UserSchema),
+  User,
   MonthData: mongoose.model('MonthData', MonthDataSchema),
   ExpensesData: mongoose.model('ExpensesData', ExpensesDataSchema),
   SavedExpense: mongoose.model('SavedExpense', SavedExpenseSchema),
