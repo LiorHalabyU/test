@@ -1,7 +1,14 @@
+/**
+ * @module routes/auth
+ *
+ * Authentication endpoints for account registration, login, logout,
+ * session hydration (/me), and password updates.
+ */
 const express = require('express');
 const router = express.Router();
 const { User, defaultWorkdayHours, defaultNavShortcuts } = require('../models');
 const { hashPassword, verifyPassword } = require('../utils/password');
+const { validatePasswordPolicy } = require('../utils/passwordPolicy');
 const { isPlainString, formatUserProfile, DEFAULT_LEAVE_SETTINGS } = require('../utils/validators');
 const { signAuthToken, setAuthCookie, clearAuthCookie, requireAuth } = require('../middleware/auth');
 const { authRateLimiter } = require('../middleware/rateLimit');
@@ -17,8 +24,15 @@ router.post('/register', authRateLimiter, async (req, res, next) => {
     if (cleanUsername.length < 2 || cleanUsername.length > 50) {
       return res.status(400).json({ success: false, message: 'Username must be between 2 and 50 characters.' });
     }
-    if (password.length < 4 || password.length > 128) {
-      return res.status(400).json({ success: false, message: 'Password must be between 4 and 128 characters.' });
+
+    // Enforce standardized password policy without trimming or modifying the password
+    const passwordCheck = validatePasswordPolicy(password);
+    if (!passwordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: passwordCheck.message,
+        errors: passwordCheck.errors
+      });
     }
 
     const existing = await User.findOne({ username: cleanUsername }).lean();
@@ -67,7 +81,8 @@ router.post('/login', authRateLimiter, async (req, res, next) => {
     }
 
     const cleanUsername = username.trim();
-    if (!cleanUsername || !password) {
+    // Do not apply the new password creation policy on login so existing users can still sign in
+    if (!cleanUsername || password.length === 0) {
       return res.status(400).json({ success: false, message: 'Invalid credentials.' });
     }
 
@@ -118,8 +133,18 @@ router.post('/change-password', requireAuth, authRateLimiter, async (req, res, n
     if (!isPlainString(oldPassword) || !isPlainString(newPassword)) {
       return res.status(400).json({ success: false, message: 'Both current and new passwords are required.' });
     }
-    if (newPassword.length < 4 || newPassword.length > 128) {
-      return res.status(400).json({ success: false, message: 'New password must be between 4 and 128 characters.' });
+    if (oldPassword.length === 0) {
+      return res.status(400).json({ success: false, message: 'Current password is required.' });
+    }
+
+    // Enforce standardized password policy on new password without trimming
+    const passwordCheck = validatePasswordPolicy(newPassword);
+    if (!passwordCheck.valid) {
+      return res.status(400).json({
+        success: false,
+        message: passwordCheck.message,
+        errors: passwordCheck.errors
+      });
     }
 
     const user = await User.findById(req.user._id).select('+password');
